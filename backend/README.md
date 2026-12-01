@@ -50,6 +50,13 @@ it surfaces what worked last time. Cold-start: only useful after tickets accumul
 |---|---|
 | `LIQUIDMATICS_EMAIL` / `_PASSWORD` | service account |
 | `ANTHROPIC_FOUNDRY_BASE_URL` / `OLLAMA_MODEL` / `OLLAMA_EMBED_MODEL` | llm + embeddings |
+| `LLM_PROVIDER` | `split` (IFM for simple turns, Claude for big ones; default when `IFM_API_KEY` is set), `claude` (default otherwise) or `ifm` |
+| `IFM_API_KEY` | IFM API key (required for `split` / `ifm`) |
+| `IFM_MODEL` | default `IFM/K2-Horizon-375B-A23B` |
+| `IFM_BASE_URL` | default `https://api.ifm.ai/v1` |
+| `IFM_TEMPERATURE` / `IFM_TOP_P` | defaults `1.0` / `0.95` (K2 Horizon recommended) |
+| `IFM_REASONING_EFFORT` | optional: `low` / `high`. Unset = server default (high). `low` is faster for tool loops |
+| `IFM_MAX_TOKENS` | optional. Unset by default: reasoning tokens count toward the cap, so keep it high if set |
 | `SENDGRID_API_KEY` | SMTP password for sendgrid.net relay |
 | `SUPPORT_TO` / `SUPPORT_CC` / `SUPPORT_FROM` | ticket email routing |
 | `APP_ADMIN_TOKEN` | secret for `/api/admin/tickets` |
@@ -86,3 +93,25 @@ json
 }
 Backend Logic:
 It clears the history list in the session file, starting the conversation over from scratch for that ID.
+
+## LLM routing (IFM for simple turns, Claude for big ones)
+`LLM_PROVIDER` controls which model answers (see `router.py`); `GET /healthz` reports the active mode.
+
+| Mode | Behaviour |
+|---|---|
+| `split` | IFM handles the simple stage, Claude handles the rest |
+| `claude` | Claude for everything (original behaviour) |
+| `ifm` | IFM for everything, with all tools |
+
+**Stage rules in `split` mode**
+- **Simple, IFM** (only the `search_customer` tool): greetings, name/CID lookup, and the "which site is yours?" list when several sites match.
+- **Big, Claude** (all tools): everything after a customer has been matched. That covers diagnosis, the health report, troubleshooting advice, past-case recall and tickets. Any message asking for a human / ticket / escalation also goes to Claude. Once a conversation reaches Claude it stays there.
+- If IFM finds exactly one matching site, or tries a tool it wasn't given, the same turn is handed to Claude.
+- If the IFM call fails, the turn falls back to Claude. The log shows which model answered each turn.
+- To change what counts as simple or big, edit `choose_stage()` / `ESCALATION_RE` in `router.py`.
+
+**Files**
+- `prompts.py` - system prompt and tool schemas shared by both models.
+- `history_format.py` - one history format for sessions (OpenAI-style), so a conversation can switch models mid-session. Old Anthropic-format sessions are migrated automatically.
+- `claude_chat.py` / `ifm_chat.py` - the two model back-ends. `ifm_chat.py` uses IFM's OpenAI-compatible Chat Completions API (`openai` package).
+- Embeddings / RAG still use Ollama `nomic-embed-text` in every mode.

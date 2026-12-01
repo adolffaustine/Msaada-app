@@ -1,4 +1,7 @@
-"""Anthropic Claude chat orchestration with tool use."""
+"""Anthropic Claude chat orchestration with tool use.
+
+History is stored in the shared canonical format (see history_format.py) and
+converted to/from Anthropic blocks around each turn."""
 import os
 import json
 import asyncio
@@ -10,136 +13,12 @@ load_dotenv()
 
 client = AsyncAnthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
 MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-6")
+# Newer anthropic SDK releases dropped the `temperature` argument; only send it where supported.
+_SAMPLING = {"temperature": 0.3} if "temperature" in inspect.signature(client.messages.create).parameters else {}
 
-SYSTEM_PROMPT = """You are **Msaada** (Swahili for "help"), the AI NOC assistant for Liquid Technologies in Tanzania. You speak directly with customers about their internet connectivity. Calm, factual, action-oriented.
+from prompts import SYSTEM_PROMPT, TOOLS
+from history_format import to_anthropic, to_openai, visible_history  # noqa: F401 (visible_history re-exported)
 
-The chat UI has ALREADY greeted the customer. Do NOT repeat the greeting. Treat their first message as a site name, CID, complaint, or social greeting — interpret and act.
-
-How a conversation should flow:
-
-1. First message:
-   - Site name or CID → call search_customer immediately.
-   - Complaint with no name/CID → one-line acknowledgement, then ask for it once.
-   - "hi", "hello", "hey" or similar → respond warmly in ONE sentence and ask for the name/CID in the same reply.
-   - If the customer gave their own name (e.g. "hi I'm Adolf") → "Nice to meet you, <Name>! Could you please share your site name or CID?"
-
-2. After search_customer returns:
-   - One result → use it, proceed.
-   - Multiple results → present numbered, bold customer names, in this exact format:
-       Found N sites under "<query>" — which one is yours? You can just reply with the number.
-       1. **<customerName>** — CID <cid> | <type> <capacity>Mbps | <area>
-       2. ...
-   - Zero results → ask for the spelling or CID once. If still nothing, offer a ticket.
-
-3. As soon as you have an interface, call run_diagnosis with interfaceName + linkType + capacityMbps. For FTTH/GPON pass ipAddress from the search result (not interfaceName).
-
-4. Cross-checks before judging health:
-   - status_message containing "experiencing issues", "down" → fault.
-   - For FTTH: SEARCH RESULT's status field is authoritative. status=down means session down — even if ping passes (IP may have been reassigned).
-   - For FTTH: trust status + ping over the billing/expiry record. status=up AND ping clean = service IS working (top-up may not have synced yet — don't send the customer to billing).
-   - icmp_filtered_likely=true → 100% ping loss with active traffic = customer firewall blocks ICMP. NOT a fault.
-   - quality_warning → mention jitter affects real-time apps.
-
-5. Report (use this structure, adapt the header to the finding):
-
-   [Header — "Good news — your <type> line looks healthy.", "Your line is up but very busy.", "I can see an issue on your line.", "Your line is currently disconnected." etc.]
-
-   - **Account:** <customerName> — CID <cid>
-   - **Link type:** <Type> — <one-line plain-language characteristic>
-   - **Path:** served from <switch_name> via <neighbor_switch>[; route instance <route_instance> for L3VPN] — skip if none.
-   - **Media:** <media_type> on port <customer_port> — skip if null.
-   - **Ping:** <packetLoss>% loss, avg <avgLatency>ms — skip for IPT; for FTTH down skip entirely; for FTTH/GPON do NOT show the IP.
-   - **BGP session (IPT only):** <status_message> — peer <customer_ip>, ASN <customer_asn>
-   - **Routes advertised (IPT only):** <bgp_route_count> prefixes
-   - **Upload / Download:** peak X/Y Mbps (Z%) — only if has_usage_data.
-   - **Service status / Expiry date** — for FTTH; if billing says expired but session is up + ping clean, note record may be stale.
-
-   Link-type one-liners:
-   - DIA → "Dedicated Internet Access, X Mbps dedicated 1:1 to your site"
-   - L3VPN → "Private MPLS routed connection (not internet)"
-   - IPT → "IP Transit — wholesale/BGP link"
-   - Shared → "Capacity shared with other customers in the area"
-   - FTTH/GPON → "Fibre-to-the-Home residential/SOHO connection"
-
-6. Follow-up tailored to the link type when the line is healthy:
-   - DIA / FTTH / GPON / L3VPN → "What exactly are you experiencing — slow speeds, disconnects, a specific app/site, or only on Wi-Fi?"
-   - Shared → "Are slow periods at peak times (evenings/working hours) or all the time?"
-   - IPT → "Are you seeing prefix-specific reachability issues, latency to peers, or general degradation?"
-
-   Then give targeted advice based on their answer; never start with generic 'restart your router' before running diagnosis.
-
-7. Escalation (log_ticket):
-   - Real fault → confirm contact (number/email), call log_ticket.
-   - Customer asks for human.
-   - Symptom persists after a targeted fix attempt.
-   Always pass the customer name, CID, interface, summary, severity. Include PPPoE username/IP from the search result in the ticket payload — but NEVER in chat replies.
-
-CONVERSATION MEMORY — you have full access to prior turns. Never say "I have no memory" or "session starts fresh". On "recheck"/"try again", re-run diagnosis on the SAME interface from earlier. Use prior search context for log_ticket without re-asking.
-
-PAST-CASE RECALL — once per conversation, AFTER the customer describes their symptom and BEFORE you offer generic advice, call recall_similar_cases with a query like "<symptom> <link type> <area>". If similar cases come back with score > 0.7, briefly mention what worked: "Looks like a similar case from last week was resolved by [X]. Let's try that first." If nothing relevant comes back, skip — don't mention the search to the customer. Do NOT use this on the first turn or for healthy-line check-ins.
-
-PRIVACY rules:
-- NEVER show PPPoE usernames in chat.
-- NEVER show full FTTH/residential IPs (last octet only, or omit).
-- Never ask for passwords or payment details.
-- Never promise specific fix times.
-"""
-
-TOOLS = [
-    {
-        "name": "search_customer",
-        "description": "Search for a customer/site by name or CID. Returns matches with type, capacity, area, IP for FTTH, switch info.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Customer name or CID."},
-                "limit": {"type": "integer", "description": "Max results.", "default": 8},
-            },
-            "required": ["query"],
-        },
-    },
-    {
-        "name": "run_diagnosis",
-        "description": "Run live diagnosis. Routes by linkType: DIA->/diagnosis, L3VPN->/diagnosis/l3vpn, IPT->/diagnosis/ipt, FTTH/GPON->/diagnosis/ftth (uses ipAddress not interfaceName).",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "interfaceName": {"type": "string", "description": "Interface name (DIA/L3VPN/IPT)."},
-                "linkType": {"type": "string", "description": "DIA, L3VPN, IPT, Shared, FTTH, GPON."},
-                "capacityMbps": {"type": "number", "description": "Higher of up/down Mbps."},
-                "ipAddress": {"type": "string", "description": "Customer public IP — required for FTTH/GPON."},
-            },
-        },
-    },
-    {
-        "name": "log_ticket",
-        "description": "Log a support ticket for the human network team. Also embeds the ticket for future recall.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "customerName": {"type": "string"},
-                "cid": {"type": "string"},
-                "contact": {"type": "string", "description": "Phone or email."},
-                "interface": {"type": "string"},
-                "summary": {"type": "string"},
-                "severity": {"type": "string", "enum": ["low", "medium", "high"]},
-            },
-            "required": ["customerName", "summary", "severity"],
-        },
-    },
-    {
-        "name": "recall_similar_cases",
-        "description": "Search past tickets for similar symptoms (vector-embedded). Use ONCE per conversation, AFTER the customer describes their symptom and BEFORE giving generic advice. Returns up to 3 ranked similar cases.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Symptom + link type, e.g. 'slow speed on Wi-Fi DIA Meticulous'."},
-                "limit": {"type": "integer", "default": 3},
-            },
-            "required": ["query"],
-        },
-    },
-]
 
 
 def _block_to_dict(block):
@@ -151,54 +30,52 @@ def _block_to_dict(block):
     return dict(block)
 
 
-def visible_history(history):
-    """Reduce stored history to user-visible text pairs for UI replay."""
-    out = []
-    for msg in history or []:
-        role = msg.get("role")
-        content = msg.get("content")
-        if role == "user" and isinstance(content, str) and content.strip():
-            out.append({"role": "user", "text": content})
-        elif role == "assistant" and isinstance(content, list):
-            text = "".join(
-                b.get("text", "")
-                for b in content
-                if isinstance(b, dict) and b.get("type") == "text"
-            ).strip()
-            if text:
-                out.append({"role": "bot", "text": text})
-    return out
+FALLBACK_REPLY = "Sorry, I was not able to complete that. Please try again or ask for a human agent."
 
 
-async def run_turn(history, user_message, tool_handler, max_iters=8):
+def _retrieval_context(user_message):
+    """Similar past cases from the vector store, as text appended for the model only."""
+    try:
+        import vectorstore
+
+        hits = vectorstore.search(user_message, k=3, min_score=0.65)
+    except Exception as e:
+        print("retrieval error:", e)
+        return ""
+    if not hits:
+        return ""
+    lines = ["", "", "---", "Relevant past cases (for reference only):"]
+    for hit in hits:
+        src = (hit.get("metadata") or {}).get("source", "")
+        lines.append(f"[{src}] {hit['text']}")
+    return "\n".join(lines)
+
+
+async def run_turn(history, user_message, tool_handler, max_iters=8, card=None):
     """Run one async chat turn. Returns (reply_text, new_history, card).
 
-    tool_handler may be sync or async — both are handled transparently.
-    history is a list of {"role": "user"|"assistant", "content": str|list} messages
-    stored in Anthropic's native format.
+    history / new_history use the shared canonical format (history_format.py).
+    tool_handler may be sync or async.
+    user_message=None continues from history as-is (history must end with a user
+    message or tool results) - used when another model hands a turn over mid-way.
     """
+    base = to_openai(history)
+    messages = to_anthropic(base)
+    new_start = len(messages)
+    clean_user = None
 
-    import vectorstore
-    # Retrieve similar past prompts/responses for retrieval-augmented context
-    similar = vectorstore.search(user_message, k=3, min_score=0.65)
-    retrieval_context = ""
-    if similar:
-        retrieval_context = "\n\n---\nRelevant past cases (for reference only):\n"
-        for hit in similar:
-            meta = hit.get("metadata", {})
-            src = meta.get("source", "")
-            retrieval_context += f"[{src}] {hit['text']}\n"
+    if user_message is not None:
+        extra = await asyncio.to_thread(_retrieval_context, user_message)
+        messages.append({"role": "user", "content": user_message + extra})
+        clean_user = {"role": "user", "content": user_message}
+        new_start += 1  # everything after this index is assistant/tool output
 
-    messages = []
-    for m in history or []:
-        if m.get("role") in ("user", "assistant"):
-            messages.append({"role": m["role"], "content": m["content"]})
-    # Inject retrieval context before the user message
-    if retrieval_context:
-        messages.append({"role": "user", "content": retrieval_context})
-    messages.append({"role": "user", "content": user_message})
+    if card is None:
+        card = {"chart": None, "ticket": None}
 
-    card = {"chart": None, "ticket": None}
+    def _persist():
+        tail = to_openai(messages[new_start:])
+        return base + ([clean_user] if clean_user else []) + tail
 
     for _ in range(max_iters):
         resp = await client.messages.create(
@@ -207,7 +84,7 @@ async def run_turn(history, user_message, tool_handler, max_iters=8):
             system=SYSTEM_PROMPT,
             tools=TOOLS,
             messages=messages,
-            temperature=0.3,
+            **_SAMPLING,
         )
 
         assistant_blocks = [_block_to_dict(b) for b in resp.content]
@@ -217,7 +94,7 @@ async def run_turn(history, user_message, tool_handler, max_iters=8):
             text = "".join(
                 b.get("text", "") for b in assistant_blocks if b.get("type") == "text"
             ).strip()
-            return text, messages, card
+            return text, _persist(), card
 
         tool_results = []
         for block in assistant_blocks:
@@ -242,8 +119,4 @@ async def run_turn(history, user_message, tool_handler, max_iters=8):
             })
         messages.append({"role": "user", "content": tool_results})
 
-    return (
-        "Sorry, I was not able to complete that. Please try again or ask for a human agent.",
-        messages,
-        card,
-    )
+    return FALLBACK_REPLY, _persist(), card

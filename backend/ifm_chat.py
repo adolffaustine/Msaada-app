@@ -1,0 +1,217 @@
+"""IFM (K2 Horizon) chat orchestration with tool use.
+
+Alternative to claude_chat.py with the same run_turn() signature. Talks to IFM's
+OpenAI-compatible Chat Completions endpoint. History uses the shared canonical
+format (history_format.py), which is OpenAI-style, so it passes straight through.
+
+run_turn() can be restricted to a subset of tools and can hand the turn over to
+another model (returns reply=None) - see router.py.
+"""
+import os
+import re
+import json
+import asyncio
+import inspect
+from openai import AsyncOpenAI
+from dotenv import load_dotenv
+
+from prompts import SYSTEM_PROMPT, TOOLS
+from history_format import to_openai, visible_history  # noqa: F401 (visible_history re-exported)
+
+load_dotenv()
+
+client = AsyncOpenAI(
+    base_url=os.environ.get("IFM_BASE_URL", "https://api.ifm.ai/v1"),
+    api_key=os.environ["IFM_API_KEY"],
+    timeout=float(os.environ.get("IFM_TIMEOUT", "120")),
+)
+MODEL = os.environ.get("IFM_MODEL", "IFM/K2-Horizon-375B-A23B")
+
+# K2 Horizon recommended sampling: temperature 1.0, top_p 0.95.
+TEMPERATURE = float(os.environ.get("IFM_TEMPERATURE", "1.0"))
+TOP_P = float(os.environ.get("IFM_TOP_P", "0.95"))
+# Optional. Unset = server default ("high"). Try "low" to cut latency in tool loops.
+REASONING_EFFORT = os.environ.get("IFM_REASONING_EFFORT", "").strip()
+# Optional cap. Left unset by default: reasoning tokens count toward it, so a low cap truncates answers.
+_max = os.environ.get("IFM_MAX_TOKENS", "").strip()
+MAX_TOKENS = int(_max) if _max else None
+
+# Anthropic-style schema -> OpenAI function-tool schema.
+OA_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": t["name"],
+            "description": t["description"],
+            "parameters": t["input_schema"],
+        },
+    }
+    for t in TOOLS
+]
+
+FALLBACK_REPLY = "Sorry, I was not able to complete that. Please try again or ask for a human agent."
+
+
+def _clean_history(history):
+    """Canonical history, minus anything that would confuse the API.
+
+    Migrates old Anthropic-format sessions, guarantees every assistant turn has a
+    `reasoning_content` string, and drops a leading slice that starts mid tool-call
+    (orphaned `tool` / `assistant` messages).
+    """
+    msgs = [dict(m) for m in to_openai(history) if isinstance(m.get("content"), (str, type(None)))]
+    for m in msgs:
+        if m["role"] == "assistant" and not isinstance(m.get("reasoning_content"), str):
+            # IFM rejects multi-turn history (422) unless every assistant turn carries
+            # reasoning_content. "" is valid - used for turns Claude wrote.
+            m["reasoning_content"] = ""
+    while msgs and not (msgs[0]["role"] == "user" and isinstance(msgs[0].get("content"), str)):
+        msgs = msgs[1:]
+    return msgs
+
+
+def _retrieval_context(user_message):
+    """Similar past cases from the vector store, as text to append for the model only."""
+    try:
+        import vectorstore
+
+        hits = vectorstore.search(user_message, k=3, min_score=0.65)
+    except Exception as e:
+        print("retrieval error:", e)
+        return ""
+    if not hits:
+        return ""
+    lines = ["", "", "---", "Relevant past cases (for reference only):"]
+    for hit in hits:
+        src = (hit.get("metadata") or {}).get("source", "")
+        lines.append(f"[{src}] {hit['text']}")
+    return "\n".join(lines)
+
+
+# IFM sometimes returns its reasoning inside `content`, ended by a closing tag such as
+# "</ifm|think>", with the real answer after it. Keep only the answer.
+_THINK_CLOSE_RE = re.compile(r"</[^<>\s]{0,30}think[^<>\s]{0,10}>", re.IGNORECASE)
+_THINK_OPEN_RE = re.compile(r"<[^</>\s]{0,30}think[^<>\s]{0,10}>", re.IGNORECASE)
+
+
+class EmptyReply(Exception):
+    """IFM returned no usable answer (e.g. only reasoning). The router falls back to Claude."""
+
+
+def _strip_think(text):
+    text = text or ""
+    parts = _THINK_CLOSE_RE.split(text)
+    if len(parts) > 1:
+        text = parts[-1]
+    elif _THINK_OPEN_RE.search(text):
+        return ""  # opened a think block and never closed it: all of it is reasoning
+    return _THINK_OPEN_RE.sub("", text).strip()
+
+
+def _reasoning_of(msg):
+    """reasoning_content (or its alias `reasoning`) from a response message; "" if absent."""
+    for key in ("reasoning_content", "reasoning"):
+        v = getattr(msg, key, None)
+        if v is None:
+            v = (getattr(msg, "model_extra", None) or {}).get(key)
+        if isinstance(v, str):
+            return v
+    return ""
+
+
+async def _call_tool(tool_handler, name, args, card):
+    try:
+        if inspect.iscoroutinefunction(tool_handler):
+            return await tool_handler(name, args, card)
+        return await asyncio.to_thread(tool_handler, name, args, card)
+    except Exception as e:
+        return {"error": str(e)}
+
+
+async def run_turn(history, user_message, tool_handler, max_iters=8,
+                   card=None, tool_names=None, extra_system="", handoff_after=None):
+    """Run one async chat turn. Returns (reply_text, new_history, card).
+
+    tool_names:     restrict the model to these tools (default: all).
+    extra_system:   text appended to the system prompt for this call.
+    handoff_after:  optional fn(tool_name, result) -> bool, called after each tool
+                    runs. If it returns True, or the model calls a tool outside
+                    tool_names, the turn is handed over: returns reply_text=None
+                    and a history that another model can continue from.
+    new_history excludes the system message and holds the clean user message
+    (without retrieval context), so it is safe to persist and replay. Assistant
+    turns keep their `reasoning_content`, which IFM expects replayed verbatim.
+    """
+    allowed = set(tool_names) if tool_names else {t["name"] for t in TOOLS}
+    tools = [t for t in OA_TOOLS if t["function"]["name"] in allowed]
+    system = SYSTEM_PROMPT + (("\n\n" + extra_system) if extra_system else "")
+
+    messages = [{"role": "system", "content": system}]
+    messages.extend(_clean_history(history))
+
+    user_idx = len(messages)
+    messages.append({"role": "user", "content": user_message + await asyncio.to_thread(_retrieval_context, user_message)})
+    clean_user_msg = {"role": "user", "content": user_message}
+
+    if card is None:
+        card = {"chart": None, "ticket": None}
+
+    extra = {}
+    if REASONING_EFFORT:
+        extra["reasoning_effort"] = REASONING_EFFORT
+    kwargs = dict(model=MODEL, tools=tools, temperature=TEMPERATURE, top_p=TOP_P)
+    if MAX_TOKENS:
+        kwargs["max_tokens"] = MAX_TOKENS
+    if extra:
+        kwargs["extra_body"] = extra
+
+    def _persistable():
+        out = messages[1:]
+        out[user_idx - 1] = clean_user_msg
+        return out
+
+    for _ in range(max_iters):
+        resp = await client.chat.completions.create(messages=messages, **kwargs)
+        choice = resp.choices[0]
+        msg = choice.message
+
+        if choice.finish_reason == "length" and not msg.tool_calls:
+            # Truncated (likely mid-reasoning): don't persist the partial answer.
+            print("ifm: response truncated (finish_reason=length)")
+            return FALLBACK_REPLY, _persistable(), card
+
+        if msg.tool_calls and any(tc.function.name not in allowed for tc in msg.tool_calls):
+            # Model wants a tool it was not given: hand over before recording the call.
+            return None, _persistable(), card
+
+        content = _strip_think(msg.content)
+        if not msg.tool_calls and not content:
+            print("ifm: empty answer after removing reasoning text")
+            raise EmptyReply()
+        entry = {"role": "assistant", "content": content, "reasoning_content": _reasoning_of(msg)}
+        if msg.tool_calls:
+            entry["tool_calls"] = [tc.model_dump(exclude_none=True) for tc in msg.tool_calls]
+        messages.append(entry)
+
+        if not msg.tool_calls:
+            return content, _persistable(), card
+
+        hand_over = False
+        for tc in msg.tool_calls:
+            name = tc.function.name
+            try:
+                args = json.loads(tc.function.arguments or "{}")
+            except json.JSONDecodeError:
+                result = {"error": "invalid tool arguments (not valid JSON)"}
+            else:
+                result = await _call_tool(tool_handler, name, args, card)
+            content_str = json.dumps(result)
+            if len(content_str) > 8000:
+                content_str = content_str[:8000]
+            messages.append({"role": "tool", "tool_call_id": tc.id, "content": content_str})
+            if handoff_after and handoff_after(name, result):
+                hand_over = True
+        if hand_over:
+            return None, _persistable(), card
+
+    return FALLBACK_REPLY, _persistable(), card

@@ -7,10 +7,12 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from dotenv import load_dotenv
-# from ollama_chat import run_turn
-from claude_chat import run_turn,visible_history
 
 load_dotenv()
+
+# LLM routing (see router.py): LLM_PROVIDER = split | claude | ifm.
+# split = IFM for simple turns (greetings, customer lookup), Claude for diagnosis/advice/tickets.
+from router import run_turn, visible_history, MODE as LLM_MODE
 
 from liquidmatics import search, diagnose, summarize_search_results, summarize_diagnosis
 from sessions import get_session, save_session
@@ -106,23 +108,16 @@ def _tool_handler(name: str, args: dict, card: dict) -> dict:
 
 
 def _trim_history(history, max_messages: int = 50) -> list:
-    """Slice history to max_messages and drop any leading tool_result messages.
+    """Slice history to max_messages without leaving orphaned tool results.
 
-    Anthropic requires every tool_result block to be preceded by an assistant
-    message containing the matching tool_use block.  A naive [-50:] slice can
-    cut off the tool_use while keeping the tool_result, causing a 400 error.
+    Every tool result must follow the tool call that produced it (history is
+    stored in the canonical format, see history_format.py). A naive [-50:] slice can cut off the call and keep the result,
+    causing a 400 error. Real user turns always have plain-string content, so
+    drop leading messages until the history starts on one.
     """
     h = history[-max_messages:]
-    while h:
-        first = h[0]
-        content = first.get("content")
-        # A user message whose content is a list of tool_result blocks has no
-        # matching tool_use above it after the slice — drop it.
-        if first.get("role") == "user" and isinstance(content, list):
-            if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
-                h = h[1:]
-                continue
-        break
+    while h and not (h[0].get("role") == "user" and isinstance(h[0].get("content"), str)):
+        h = h[1:]
     return h
 
 
@@ -176,6 +171,8 @@ async def api_chat(req: Request):
         raise HTTPException(500, str(e))
 
 
+_BG_TASKS: set = set()
+
 _TOOL_STATUS = {
     "search_customer": "Searching for your account...",
     "run_diagnosis": "Running live diagnosis on your link — please wait...",
@@ -214,20 +211,36 @@ async def api_chat_stream(req: Request):
             await queue.put(_DONE)
 
     async def generate():
-        asyncio.create_task(_run())
+        task = asyncio.create_task(_run())
+        _BG_TASKS.add(task)  # strong reference so the task is not garbage-collected mid-run
+        task.add_done_callback(_BG_TASKS.discard)
+        # Comment lines are ignored by the client's parser, but keep proxies (nginx etc.)
+        # from closing a stream that has been silent while a model is thinking.
+        yield ": open\n\n"
         while True:
-            event = await queue.get()
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=10)
+            except asyncio.TimeoutError:
+                yield ": keep-alive\n\n"
+                continue
             if event is _DONE:
                 break
             yield f"data: {json.dumps(event)}\n\n"
 
-        if "error" in result:
-            yield f"data: {json.dumps({'type': 'error', 'message': result['error']})}\n\n"
-        else:
-            sess["history"] = _trim_history(result["history"])
-            sess["lastSeen"] = int(time.time())
-            save_session(sid, sess)
-            yield f"data: {json.dumps({'type': 'done', 'sessionId': sid, 'reply': result['reply'], 'card': result['card']})}\n\n"
+        try:
+            if "error" in result:
+                yield f"data: {json.dumps({'type': 'error', 'message': result['error']})}\n\n"
+            else:
+                sess["history"] = _trim_history(result["history"])
+                sess["lastSeen"] = int(time.time())
+                save_session(sid, sess)
+                payload = {'type': 'done', 'sessionId': sid, 'reply': result['reply'], 'card': result['card']}
+                yield f"data: {json.dumps(payload, default=str)}\n\n"
+        except Exception as e:
+            # Never abort a stream that has already started - the browser reports that as
+            # ERR_INCOMPLETE_CHUNKED_ENCODING. Send a clean error event instead.
+            print("chat stream finalize error:", repr(e))
+            yield f"data: {json.dumps({'type': 'error', 'message': 'internal error'})}\n\n"
 
     return StreamingResponse(
         generate(),
@@ -266,7 +279,7 @@ async def api_admin_tickets(token: str = ""):
 
 @app.get("/healthz")
 async def healthz():
-    return {"ok": True, "service": "msaada"}
+    return {"ok": True, "service": "msaada", "llm": LLM_MODE}
 
 
 if __name__ == "__main__":
