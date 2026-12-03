@@ -4,7 +4,7 @@ import sqlite3
 import time
 import chromadb
 from chromadb.config import Settings
-from . import config
+import config
 
 
 def _repair_chroma_seq_ids(chroma_dir):

@@ -3,7 +3,7 @@ and result shaping (mirrors the live app)."""
 import time
 import threading
 import httpx
-from . import config
+import config
 
 _lock = threading.Lock()
 _token = None

@@ -2,7 +2,7 @@
 and schedule-file storage."""
 import time
 import base64
-from . import store, auth
+import store, auth
 
 DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
 _presence = {}  # email -> {name, lastSeen}

@@ -1,7 +1,7 @@
 """Per-user conversation index (chat-history list) keyed by role+identity."""
 import time
 import hashlib
-from . import store
+import store
 
 
 def user_key(auth: dict):

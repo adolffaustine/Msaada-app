@@ -133,6 +133,9 @@ def _normalize_for_send(messages):
 
 def _retrieval_context(user_message):
     """Similar past cases from the vector store, as text to append for the model only."""
+    from prompts import NO_RETRIEVAL
+    if NO_RETRIEVAL.get():
+        return ""
     try:
         import vectorstore
 

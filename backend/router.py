@@ -1,6 +1,6 @@
 """Routes each chat turn to IFM (simple stage) or Claude (big stage).
 
-LLM_PROVIDER:
+LLM_ROUTING (or LLM_PROVIDER):
   split   IFM for simple turns, Claude for the rest (default when IFM_API_KEY is set)
   claude  Claude for everything (default when IFM_API_KEY is not set)
   ifm     IFM for everything, all tools
@@ -25,11 +25,11 @@ import json
 from history_format import to_openai, visible_history  # noqa: F401 (re-exported for main.py)
 import fastpath
 
-_requested = os.environ.get("LLM_PROVIDER", "").strip().lower()
-if not _requested:
-    _requested = "split" if os.environ.get("IFM_API_KEY") else "claude"
+_requested = (os.environ.get("LLM_ROUTING") or os.environ.get("LLM_PROVIDER") or "").strip().lower()
 if _requested not in ("split", "claude", "ifm"):
-    raise RuntimeError(f"Unknown LLM_PROVIDER {_requested!r} (expected 'split', 'claude' or 'ifm')")
+    if _requested:  # e.g. the old upstream values auto / anthropic / openrouter
+        print(f"router: ignoring unsupported LLM_PROVIDER/LLM_ROUTING value {_requested!r}, using the default")
+    _requested = "split" if os.environ.get("IFM_API_KEY") else "claude"
 MODE = _requested
 
 _claude = _ifm = None

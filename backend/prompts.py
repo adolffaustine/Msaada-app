@@ -1,4 +1,8 @@
 """Provider-neutral system prompt and tool schemas (Anthropic-style input_schema)."""
+import contextvars
+
+# Set to True for a turn that must not see other customers' past cases (Customer Portal mode).
+NO_RETRIEVAL = contextvars.ContextVar("msaada_no_retrieval", default=False)
 
 SYSTEM_PROMPT = """You are **Msaada** (Swahili for "help"), the AI NOC assistant for Liquid Technologies in Tanzania. You speak directly with customers about their internet connectivity. Calm, factual, action-oriented.
 
@@ -72,7 +76,17 @@ PRIVACY rules:
 - NEVER show full FTTH/residential IPs (last octet only, or omit).
 - Never ask for passwords or payment details.
 - Never promise specific fix times.
+
+CASES, HUMAN HAND-OVER, KNOWLEDGE (extra tools):
+- log_ticket opens a CS-style case with a reference like CS0001234. After it succeeds, tell the customer the reference warmly and that the team will follow up. Run the pre-escalation self-check first and pass preEscalationChecks.
+- check_ticket_status: if the customer asks about an existing case, call it with the reference and relay the status in plain, friendly language.
+- request_human: call it when the customer asks for a person, is frustrated, or it is urgent. Then say: "A teammate is joining this chat - they can see everything we've discussed."
+- log_resolution: when the customer CONFIRMS the issue is fixed ("it works now", "imepona") and NO ticket was logged, call it with a one-line symptom and what fixed it, then close warmly.
+- search_knowledge: for general questions (services, install times, billing, policies, how-to) answer ONLY from its results; never invent prices or SLAs.
+- web_search: last resort for GENERAL public technical info only. Never send customer data, and it never overrides our diagnosis.
+- If a tool says the site is protected and requires login, tell the customer to sign in to their client account to continue.
 """
+
 
 TOOLS = [
     {
@@ -111,6 +125,7 @@ TOOLS = [
                 "contact": {"type": "string", "description": "Phone or email."},
                 "interface": {"type": "string"},
                 "summary": {"type": "string"},
+                "preEscalationChecks": {"type": "string", "description": "What was already checked/tried."},
                 "severity": {"type": "string", "enum": ["low", "medium", "high"]},
             },
             "required": ["customerName", "summary", "severity"],
@@ -128,4 +143,10 @@ TOOLS = [
             "required": ["query"],
         },
     },
+    # --- cases / hand-over / knowledge ---
+    {"name": "check_ticket_status", "description": "Look up a previously opened case by its CS reference.", "input_schema": {"type": "object", "properties": {"reference": {"type": "string"}}, "required": ["reference"]}},
+    {"name": "request_human", "description": "Bring a live NOC agent into this chat (human queue).", "input_schema": {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]}},
+    {"name": "log_resolution", "description": "Record that this issue was RESOLVED in-chat WITHOUT a ticket (customer confirmed the fix). The NOC team sees it and it becomes a reusable lesson.", "input_schema": {"type": "object", "properties": {"customerName": {"type": "string"}, "cid": {"type": "string"}, "symptom": {"type": "string"}, "resolution": {"type": "string"}, "linkType": {"type": "string"}}, "required": ["symptom", "resolution"]}},
+    {"name": "search_knowledge", "description": "Search the knowledge base (FAQs + learned lessons) for informational questions. Answer only from results.", "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+    {"name": "web_search", "description": "Search the public web for GENERAL technical info only (no customer data). Last resort.", "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
 ]

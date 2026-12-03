@@ -5,7 +5,7 @@ import hashlib
 import secrets
 import time
 import httpx
-from . import config, store, liquidmatics
+import config, store, liquidmatics
 
 # Local staff accounts (e.g. line manager without a monitoring login).
 STAFF_ACCOUNTS = [

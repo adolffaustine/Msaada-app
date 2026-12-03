@@ -1,10 +1,19 @@
 """CS-style support cases (Tanzania opco / Raha Helpdesk) with status history,
 assignment, follow-up flags, customer-safe status, and external-ITSM stubs."""
 import time
-from . import store, config
+import functools
+import store, config
 
 OPEN_STATUSES = ["New", "Assigned", "In Progress", "Pending"]
 VALID_STATUSES = OPEN_STATUSES + ["Resolved", "Closed", "Cancelled"]
+
+
+def _locked(fn):
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        with store.file_lock("itsm"):
+            return fn(*a, **kw)
+    return wrapper
 
 
 def _load():
@@ -35,6 +44,7 @@ def _fetch_external_status(case):
     return None
 
 
+@_locked
 def create_case(**inp):
     now = int(time.time())
     ref = _next_reference()
@@ -77,6 +87,7 @@ def find_by_reference(ref):
     return next((c for c in _load() if str(c.get("reference") or c.get("id") or "").upper() == r), None)
 
 
+@_locked
 def update_status(ref, status=None, note=None, by=None):
     cases = _load()
     r = str(ref or "").strip().upper()
@@ -94,6 +105,7 @@ def update_status(ref, status=None, note=None, by=None):
     return c
 
 
+@_locked
 def assign(ref, email=None, name=None, by=None):
     cases = _load()
     r = str(ref or "").strip().upper()
@@ -115,6 +127,7 @@ def due_for_follow_up(stale_seconds):
     return [c for c in _load() if c.get("status") in OPEN_STATUSES and (now - (c.get("updatedAt") or c.get("createdAt") or now)) >= stale_seconds]
 
 
+@_locked
 def mark_follow_up_alerted(ref):
     cases = _load()
     r = str(ref or "").strip().upper()

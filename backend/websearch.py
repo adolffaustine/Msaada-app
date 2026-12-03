@@ -1,7 +1,7 @@
 """Public web search adapter — disabled until WEB_SEARCH_API_KEY is set.
 Providers: serper | brave | bing."""
 import httpx
-from . import config
+import config
 
 
 def search(query: str, num: int = 5):

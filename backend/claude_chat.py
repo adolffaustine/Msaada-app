@@ -35,6 +35,9 @@ FALLBACK_REPLY = "Sorry, I was not able to complete that. Please try again or as
 
 def _retrieval_context(user_message):
     """Similar past cases from the vector store, as text appended for the model only."""
+    from prompts import NO_RETRIEVAL
+    if NO_RETRIEVAL.get():
+        return ""
     try:
         import vectorstore
 
