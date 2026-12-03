@@ -1,22 +1,50 @@
-# Python
-.venv/
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
-*.egg-info/
+# ------------------------------------------------------------
+# Msaada — root .gitignore
+# ------------------------------------------------------------
 
-# Environment
-.env
-.env.*
-
-# Node
+# --- Node / frontend ---
 node_modules/
-dist/
-
-# Logs
+frontend/node_modules/
+frontend/.vite/
+frontend/dist/
+frontend/build/
 *.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
 
-# OS
+# --- Python / backend ---
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+env/
+.env
+.env.local
+.env.*.local
+backend/.env
+backend/venv/
+backend/.venv/
+
+# --- IDE / OS ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
 .DS_Store
 Thumbs.db
+
+# --- Backend data / runtime (sessions, chroma, tickets, etc.) ---
+backend/data/
+*.sqlite
+*.sqlite3
+
+# --- Misc ---
+coverage/
+.coverage
+.pytest_cache/
+.mypy_cache/
+.tox/
