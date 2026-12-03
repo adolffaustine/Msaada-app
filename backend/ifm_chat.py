@@ -10,8 +10,10 @@ another model (returns reply=None) - see router.py.
 import os
 import re
 import json
+import time
 import asyncio
 import inspect
+import openai
 from openai import AsyncOpenAI
 from dotenv import load_dotenv
 
@@ -20,10 +22,16 @@ from history_format import to_openai, visible_history  # noqa: F401 (visible_his
 
 load_dotenv()
 
+# Per-attempt timeout and a total time budget per turn. On a timeout the router falls back
+# to Claude, so these cap how long a customer can wait on IFM.
+IFM_TIMEOUT = float(os.environ.get("IFM_TIMEOUT", "20"))
+IFM_DEADLINE = float(os.environ.get("IFM_DEADLINE", "30"))
+
 client = AsyncOpenAI(
     base_url=os.environ.get("IFM_BASE_URL", "https://api.ifm.ai/v1"),
     api_key=os.environ["IFM_API_KEY"],
-    timeout=float(os.environ.get("IFM_TIMEOUT", "120")),
+    timeout=IFM_TIMEOUT,
+    max_retries=0,  # retries are handled in _create_with_retry (IFM-specific rules)
 )
 MODEL = os.environ.get("IFM_MODEL", "IFM/K2-Horizon-375B-A23B")
 
@@ -68,6 +76,59 @@ def _clean_history(history):
     while msgs and not (msgs[0]["role"] == "user" and isinstance(msgs[0].get("content"), str)):
         msgs = msgs[1:]
     return msgs
+
+
+def _retry_kind(e):
+    """Which IFM failure this is, if it is worth retrying (see docs/RAG notes)."""
+    status = getattr(e, "status_code", None)
+    text = str(getattr(e, "message", "") or e).lower()
+    if status == 400 and "upstream request failed" in text:
+        return "up400"      # gateway fails some requests at random; the same request often works next try
+    if status in (429, 500, 502, 503, 504):
+        return "gateway"    # provider-side blip
+    if isinstance(e, openai.APIConnectionError) and not isinstance(e, openai.APITimeoutError):
+        return "gateway"
+    return None             # incl. timeouts: don't wait again, let the router fall back to Claude
+
+
+async def _create_with_retry(messages, kwargs, t0):
+    last = None
+    for attempt in range(1, 5):
+        try:
+            return await client.chat.completions.create(messages=messages, **kwargs)
+        except Exception as e:
+            last = e
+            kind = _retry_kind(e)
+            limit = 3 if kind == "up400" else 4
+            if kind is None or attempt >= limit:
+                raise
+            wait = 0.5 * attempt if kind == "up400" else 2 ** (attempt - 1)
+            if time.monotonic() - t0 + wait > IFM_DEADLINE:
+                raise
+            print(f"ifm: {kind} error ({getattr(e, 'status_code', type(e).__name__)}) on attempt {attempt}/{limit}; retrying in {wait}s")
+            await asyncio.sleep(wait)
+    raise last
+
+
+def _normalize_for_send(messages):
+    """Tidy the request the way IFM's gateway needs it (the model never sees these changes):
+    drop assistant turns with no text and no tool calls, and merge back-to-back user messages
+    (the gateway answers those with a 400)."""
+    out = []
+    for m in messages:
+        if m["role"] == "assistant":
+            if not str(m.get("content") or "").strip() and not m.get("tool_calls"):
+                continue
+            out.append({**m, "content": m.get("content") or "",
+                        "reasoning_content": m.get("reasoning_content") if isinstance(m.get("reasoning_content"), str) else ""})
+            continue
+        prev = out[-1] if out else None
+        if (m["role"] == "user" and prev and prev["role"] == "user"
+                and isinstance(m.get("content"), str) and isinstance(prev.get("content"), str)):
+            out[-1] = {**prev, "content": prev["content"] + "\n\n" + m["content"]}
+            continue
+        out.append(m)
+    return out
 
 
 def _retrieval_context(user_message):
@@ -155,6 +216,7 @@ async def run_turn(history, user_message, tool_handler, max_iters=8,
 
     if card is None:
         card = {"chart": None, "ticket": None}
+    t0 = time.monotonic()
 
     extra = {}
     if REASONING_EFFORT:
@@ -171,7 +233,7 @@ async def run_turn(history, user_message, tool_handler, max_iters=8,
         return out
 
     for _ in range(max_iters):
-        resp = await client.chat.completions.create(messages=messages, **kwargs)
+        resp = await _create_with_retry(_normalize_for_send(messages), kwargs, t0)
         choice = resp.choices[0]
         msg = choice.message
 

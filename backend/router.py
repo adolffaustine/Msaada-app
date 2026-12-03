@@ -5,6 +5,9 @@ LLM_PROVIDER:
   claude  Claude for everything (default when IFM_API_KEY is not set)
   ifm     IFM for everything, all tools
 
+Before any model is called in the simple stage, fastpath.py handles pure greetings, bare CIDs
+and (optionally, via Laya) short customer lookups without an LLM.
+
 Stage rules (split mode):
   SIMPLE (IFM, search_customer only): greetings, small talk, name/CID lookup,
          presenting the "which site is yours?" list, zero-match follow-ups.
@@ -20,6 +23,7 @@ import re
 import json
 
 from history_format import to_openai, visible_history  # noqa: F401 (re-exported for main.py)
+import fastpath
 
 _requested = os.environ.get("LLM_PROVIDER", "").strip().lower()
 if not _requested:
@@ -98,6 +102,19 @@ async def run_turn(history, user_message, tool_handler, max_iters=8):
     card = {"chart": None, "ticket": None}
 
     if stage == "simple":
+        # 0. No-model fast path: greetings, bare CIDs, Laya-confirmed lookups.
+        try:
+            fp = await fastpath.run(history, user_message, tool_handler, card)
+        except Exception as e:
+            print("router: fast path failed, continuing normally:", repr(e))
+            fp = None
+        if fp and fp["kind"] == "reply":
+            print("router: turn answered by fast path (no model)")
+            return fp["reply"], fp["history"], card
+        if fp and fp["kind"] == "handoff":
+            print("router: fast path found 1 site, Claude continues")
+            return await _claude.run_turn(fp["history"], None, tool_handler, max_iters, card=card)
+
         try:
             reply, new_hist, card = await _ifm.run_turn(
                 history, user_message, tool_handler, max_iters, card=card,

@@ -49,7 +49,10 @@ it surfaces what worked last time. Cold-start: only useful after tickets accumul
 | Var | Purpose |
 |---|---|
 | `LIQUIDMATICS_EMAIL` / `_PASSWORD` | service account |
-| `ANTHROPIC_FOUNDRY_BASE_URL` / `OLLAMA_MODEL` / `OLLAMA_EMBED_MODEL` | llm + embeddings |
+| `OPENROUTER_API_KEY` | OpenRouter key, used for embeddings (keep it in `.env` only) |
+| `OPENROUTER_EMBED_MODEL` | e.g. `nvidia/llama-nemotron-embed-vl-1b-v2:free`. With the key set, embeddings use OpenRouter |
+| `OPENROUTER_BASE_URL` | optional, default `https://openrouter.ai/api/v1` |
+| `ANTHROPIC_FOUNDRY_BASE_URL` / `OLLAMA_EMBED_MODEL` | legacy Ollama embeddings, used only when the OpenRouter vars are not set |
 | `LLM_PROVIDER` | `split` (IFM for simple turns, Claude for big ones; default when `IFM_API_KEY` is set), `claude` (default otherwise) or `ifm` |
 | `IFM_API_KEY` | IFM API key (required for `split` / `ifm`) |
 | `IFM_MODEL` | default `IFM/K2-Horizon-375B-A23B` |
@@ -114,4 +117,14 @@ It clears the history list in the session file, starting the conversation over f
 - `prompts.py` - system prompt and tool schemas shared by both models.
 - `history_format.py` - one history format for sessions (OpenAI-style), so a conversation can switch models mid-session. Old Anthropic-format sessions are migrated automatically.
 - `claude_chat.py` / `ifm_chat.py` - the two model back-ends. `ifm_chat.py` uses IFM's OpenAI-compatible Chat Completions API (`openai` package).
-- Embeddings / RAG still use Ollama `nomic-embed-text` in every mode.
+- Embeddings / RAG use OpenRouter when `OPENROUTER_API_KEY` + `OPENROUTER_EMBED_MODEL` are set, otherwise Ollama.
+
+## Embeddings (RAG)
+- Each stored vector is tagged with the model that made it. After changing the embedding model, older vectors are ignored (never mixed). Past tickets need re-embedding to be found again; new tickets are embedded automatically.
+- Free OpenRouter models are rate limited. Repeated texts are cached in memory, and after a 429 the app pauses embeddings for 60 seconds; chat keeps working without recall meanwhile.
+
+## IFM multi-turn note
+IFM requires every assistant message in the history to carry `reasoning_content` (empty string allowed). `ifm_chat.py` stores it from IFM replies, replays it verbatim, and sends `""` for turns written by Claude.
+
+## Streaming
+`/api/chat/stream` sends `: keep-alive` comment lines every 10s while a model is working, so proxies do not drop an idle connection. Behind nginx also set `proxy_buffering off;`, `proxy_http_version 1.1;` and `proxy_read_timeout 300s;` for `/api/`.

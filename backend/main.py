@@ -107,6 +107,61 @@ def _tool_handler(name: str, args: dict, card: dict) -> dict:
     return {"error": f"unknown tool {name}"}
 
 
+# ---- Customer Portal access ------------------------------------------------------------
+# The portal backend (never the browser) calls this service with the shared key in the
+# x-portal-key header and a `scope` listing the CIDs the signed-in customer owns. In that
+# mode the bot can only see and diagnose those links. Portal sessions use ids starting
+# with "p-"; nobody without the key can read, write or reset them.
+PORTAL_CHAT_KEY = os.environ.get("PORTAL_CHAT_KEY", "")
+PORTAL_PREFIX = "p-"
+
+
+def _is_portal(req: Request) -> bool:
+    import hmac
+    given = req.headers.get("x-portal-key", "")
+    return len(PORTAL_CHAT_KEY) >= 24 and hmac.compare_digest(given.encode(), PORTAL_CHAT_KEY.encode())
+
+
+def _guard_sid(sid: str, portal: bool):
+    """Portal sessions belong to the portal only, and the portal may only use portal sessions."""
+    if str(sid or "").startswith(PORTAL_PREFIX) != portal:
+        raise HTTPException(403, "forbidden")
+
+
+def _make_scoped_handler(cids: set, sess: dict):
+    """Tool handler that limits the bot to the customer's own links."""
+    refs = sess.setdefault("scopeRefs", [])  # interfaces / IPs of links found in this session
+
+    def handler(name: str, args: dict, card: dict) -> dict:
+        if name == "search_customer":
+            results = search(args.get("query", ""), limit=max(int(args.get("limit", 8) or 8), 25))
+            mine = [r for r in results if str(r.get("cid") or "").strip().lower() in cids]
+            for r in mine:
+                for ref in (r.get("interface"), (r.get("data") or {}).get("ip")):
+                    if ref and ref not in refs:
+                        refs.append(ref)
+            return {"results": summarize_search_results(mine[:8])}
+
+        if name == "run_diagnosis":
+            ref_if, ref_ip = args.get("interfaceName"), args.get("ipAddress")
+            if not ((ref_if and ref_if in refs) or (ref_ip and ref_ip in refs)):
+                return {"error": "That link is not on this account. Search for one of your own links first."}
+            return _tool_handler(name, args, card)
+
+        if name == "log_ticket":
+            cid = str(args.get("cid") or "").strip().lower()
+            if cid and cid not in cids:
+                return {"error": "That circuit is not on this account."}
+            return _tool_handler(name, args, card)
+
+        if name == "recall_similar_cases":
+            return {"hits": [], "count": 0}  # past cases belong to other customers
+
+        return {"error": f"unknown tool {name}"}
+
+    return handler
+
+
 def _trim_history(history, max_messages: int = 50) -> list:
     """Slice history to max_messages without leaving orphaned tool results.
 
@@ -128,6 +183,10 @@ async def api_chat(req: Request):
     message = (body.get("message") or "").strip()
     if not message:
         raise HTTPException(400, "empty message")
+
+    _guard_sid(sid, False)  # portal sessions only use /api/chat/stream
+    if _is_portal(req):
+        raise HTTPException(403, "forbidden")
 
     sess = get_session(sid)
 
@@ -189,14 +248,25 @@ async def api_chat_stream(req: Request):
     if not message:
         raise HTTPException(400, "empty message")
 
+    portal = _is_portal(req)
+    _guard_sid(sid, portal)
     sess = get_session(sid)
+
+    base_handler = _tool_handler
+    if portal:
+        scope = body.get("scope") or {}
+        cids = {str(c).strip().lower() for c in (scope.get("cids") or []) if c}
+        if not cids:
+            raise HTTPException(400, "scope.cids is required")
+        base_handler = _make_scoped_handler(cids, sess)
+
     queue: asyncio.Queue = asyncio.Queue()
     _DONE = object()
 
     async def _streaming_tool_handler(name: str, args: dict, card: dict) -> dict:
         if name in _TOOL_STATUS:
             await queue.put({"type": "status", "text": _TOOL_STATUS[name]})
-        return await asyncio.to_thread(_tool_handler, name, args, card)
+        return await asyncio.to_thread(base_handler, name, args, card)
 
     result: dict = {}
 
@@ -250,7 +320,8 @@ async def api_chat_stream(req: Request):
 
 
 @app.get("/api/history")
-async def api_history(sessionId: str):
+async def api_history(sessionId: str, request: Request):
+    _guard_sid(sessionId, _is_portal(request))
     sess = get_session(sessionId, create_if_missing=False)
     if not sess:
         return {"messages": []}
@@ -262,6 +333,7 @@ async def api_reset(req: Request):
     body = await req.json()
     sid = body.get("sessionId")
     if sid:
+        _guard_sid(sid, _is_portal(req))
         save_session(sid, {"history": [], "lastSeen": int(time.time())})
     return {"ok": True}
 
