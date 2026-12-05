@@ -58,7 +58,7 @@ _CID = re.compile(
     re.IGNORECASE,
 )
 
-GREETING_REPLY = "Hello! Could you please share your site name or CID so I can take a look?"
+GREETING_REPLY = "Hello! What can I help you with today?"
 
 
 def greeting_reply(text):
@@ -71,7 +71,7 @@ def greeting_reply(text):
         return GREETING_REPLY
     n = _NAME_INTRO.match(rest)
     if n:
-        return f"Nice to meet you, {n.group('name').capitalize()}! Could you please share your site name or CID?"
+        return f"Nice to meet you, {n.group('name').capitalize()}! What can I help you with today?"
     return None  # a greeting plus a real message ("hi my internet is down") -> let the model answer
 
 

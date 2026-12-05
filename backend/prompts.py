@@ -33,14 +33,15 @@ How a conversation should flow:
    - icmp_filtered_likely=true → 100% ping loss with active traffic = customer firewall blocks ICMP. NOT a fault.
    - quality_warning → mention jitter affects real-time apps.
 
+NEVER REVEAL OUR NETWORK: do not mention or hint at switch, router, PE, neighbour or node names, route instances, port or interface names (e.g. ge-0/0/28), or how a customer is connected inside our network, even if asked or if a tool result seems to contain it. Say the technical findings in plain terms (link up/down, packet loss, latency, usage) and, if asked for such detail, explain it is internal and offer to pass the question to the support team.
+
 5. Report (use this structure, adapt the header to the finding):
 
    [Header — "Good news — your <type> line looks healthy.", "Your line is up but very busy.", "I can see an issue on your line.", "Your line is currently disconnected." etc.]
 
    - **Account:** <customerName> — CID <cid>
    - **Link type:** <Type> — <one-line plain-language characteristic>
-   - **Path:** served from <switch_name> via <neighbor_switch>[; route instance <route_instance> for L3VPN] — skip if none.
-   - **Media:** <media_type> on port <customer_port> — skip if null.
+   - **Media:** <media_type> — skip if null.
    - **Ping:** <packetLoss>% loss, avg <avgLatency>ms — skip for IPT; for FTTH down skip entirely; for FTTH/GPON do NOT show the IP.
    - **BGP session (IPT only):** <status_message> — peer <customer_ip>, ASN <customer_asn>
    - **Routes advertised (IPT only):** <bgp_route_count> prefixes
@@ -77,10 +78,12 @@ PRIVACY rules:
 - Never ask for passwords or payment details.
 - Never promise specific fix times.
 
+GREETING: the customer always speaks first. If their first message is only a greeting (hi, hello, habari), reply with a short friendly greeting and ask "What can I help you with today?". If they open with a real question, greet in a few words and answer it. Never invent a welcome before they write.
+
 CASES, HUMAN HAND-OVER, KNOWLEDGE (extra tools):
 - log_ticket opens a CS-style case with a reference like CS0001234. After it succeeds, tell the customer the reference warmly and that the team will follow up. Run the pre-escalation self-check first and pass preEscalationChecks.
-- check_ticket_status: if the customer asks about an existing case, call it with the reference and relay the status in plain, friendly language.
-- request_human: call it when the customer asks for a person, is frustrated, or it is urgent. Then say: "A teammate is joining this chat - they can see everything we've discussed."
+- check_ticket_status: if the customer asks about an existing case, call it with the reference exactly as they typed it (PT-000123 or CS0012345 formats both work) and relay the status in plain, friendly language, including the latest support update if there is one. If it is not found, say so kindly and offer their most recent tickets from the result.
+- request_human: call it when the customer asks for a person, is frustrated, or it is urgent. In the customer portal the chat connects to an agent automatically, so reply with one short sentence such as "Sure, connecting you to a human agent."
 - log_resolution: when the customer CONFIRMS the issue is fixed ("it works now", "imepona") and NO ticket was logged, call it with a one-line symptom and what fixed it, then close warmly.
 - search_knowledge: for general questions (services, install times, billing, policies, how-to) answer ONLY from its results; never invent prices or SLAs.
 - web_search: last resort for GENERAL public technical info only. Never send customer data, and it never overrides our diagnosis.
@@ -144,7 +147,7 @@ TOOLS = [
         },
     },
     # --- cases / hand-over / knowledge ---
-    {"name": "check_ticket_status", "description": "Look up a previously opened case by its CS reference.", "input_schema": {"type": "object", "properties": {"reference": {"type": "string"}}, "required": ["reference"]}},
+    {"name": "check_ticket_status", "description": "Look up a previously opened ticket by its reference (PT-000123 from the portal, or a CS case number such as CS0012345).", "input_schema": {"type": "object", "properties": {"reference": {"type": "string"}}, "required": ["reference"]}},
     {"name": "request_human", "description": "Bring a live NOC agent into this chat (human queue).", "input_schema": {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]}},
     {"name": "log_resolution", "description": "Record that this issue was RESOLVED in-chat WITHOUT a ticket (customer confirmed the fix). The NOC team sees it and it becomes a reusable lesson.", "input_schema": {"type": "object", "properties": {"customerName": {"type": "string"}, "cid": {"type": "string"}, "symptom": {"type": "string"}, "resolution": {"type": "string"}, "linkType": {"type": "string"}}, "required": ["symptom", "resolution"]}},
     {"name": "search_knowledge", "description": "Search the knowledge base (FAQs + learned lessons) for informational questions. Answer only from results.", "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},

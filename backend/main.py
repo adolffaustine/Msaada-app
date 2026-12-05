@@ -149,6 +149,30 @@ def _protected_reply(sess_auth, card, searching: bool):
     return req_login, msg
 
 
+# Internal network detail the assistant must never reveal to customers (switches, neighbours, route instances, ports).
+_INTERNAL_KEYS = {"switchName", "neighborSwitch", "routeInstance", "port", "switch_name", "neighbor_switch", "route_instance", "customer_port"}
+
+
+def _strip_internal(x):
+    if isinstance(x, dict):
+        return {k: _strip_internal(v) for k, v in x.items() if k not in _INTERNAL_KEYS}
+    if isinstance(x, list):
+        return [_strip_internal(v) for v in x]
+    return x
+
+
+def _hide_infra(handler, sess_auth=None):
+    """Customers never see our switches/nodes: remove those fields from tool results before the model sees them.
+    NOC staff sessions keep the full detail. HIDE_INFRA=0 turns this off."""
+    if os.environ.get("HIDE_INFRA", "1") == "0" or (sess_auth or {}).get("role") == "staff":
+        return handler
+
+    def wrapped(name, args, card):
+        return _strip_internal(handler(name, args, card))
+
+    return wrapped
+
+
 def build_tool_handler(sess_auth, sid):
     def handler(name, args, card):
         if name == "search_customer":
@@ -287,7 +311,13 @@ def build_tool_handler(sess_auth, sid):
     return handler
 
 
-def _make_scoped_handler(cids: set, sess: dict, sid: str):
+def _tkey(ref):
+    """PT-000005 / CS11537699 / CS0011537699 -> ('PT','5') / ('CS','11537699'): zero padding and dashes do not matter."""
+    m = re.search(r"([A-Za-z]{2,3})\D*0*(\d+)", str(ref or ""))
+    return (m.group(1).upper(), m.group(2)) if m else None
+
+
+def _make_scoped_handler(cids: set, sess: dict, sid: str, tickets: list = None):
     """Portal mode: limit the bot to the signed-in customer's own links."""
     refs = sess.setdefault("scopeRefs", [])  # interfaces / IPs of links found in this session
     # The portal already signed this customer in and gave us the CIDs they own, so the
@@ -326,14 +356,34 @@ def _make_scoped_handler(cids: set, sess: dict, sid: str):
                     "note": "The ticket is created for the customer automatically and its reference is shown under your "
                             "message. Say it has been submitted and the team will follow up. Do NOT invent a reference number."}
 
-        if name in ("check_ticket_status", "search_knowledge"):
-            return base(name, args, card)  # case lookups are limited to this session's own cases
+        if name == "check_ticket_status":
+            # the customer's tickets live in the portal, which sends them with every message (scope.tickets)
+            def view(t):
+                return {k: t.get(k) for k in ("ref", "caseNumber", "subject", "category", "status", "lastUpdate", "latestSupportUpdate")}
+            key = _tkey(args.get("reference"))
+            if key:
+                hit = next((t for t in tickets if key in (_tkey(t.get("ref")), _tkey(t.get("caseNumber")))), None)
+                if hit:
+                    return {"found": True, **view(hit),
+                            "note": "status: open = being worked on; resolved = support proposed a fix and waits for the customer to accept or reject it in the portal; closed = finished. Relay it in plain, friendly language."}
+                return {"found": False, "note": "No ticket with that reference on this customer's account. Ask them to re-check it (portal tickets look like PT-000123; support cases like CS0012345), or offer their most recent tickets.",
+                        "recent": [view(t) for t in tickets[:5]]}
+            return {"found": False, "recent": [view(t) for t in tickets[:5]],
+                    "note": "No reference given: these are the customer's most recent tickets. Ask which one they mean."}
+
+        if name == "search_knowledge":
+            return base(name, args, card)
 
         if name == "recall_similar_cases":
             return {"hits": [], "count": 0}  # past cases belong to other customers
 
         if name == "request_human":
-            return {"ok": False, "message": "Live agents are not available in this chat. Offer to log a support case instead."}
+            # The portal runs its own live chat (socket.io); the widget starts it automatically.
+            card["requestHuman"] = {"reason": (args.get("reason") or "Customer asked for a person.")[:240]}
+            return {"ok": True,
+                    "note": "The customer is being connected to a human agent automatically. Reply with ONE short sentence only, "
+                            "e.g. 'Sure, connecting you to a human agent.' Do NOT ask for more details, do NOT mention buttons, "
+                            "and do NOT say agents are unavailable."}
 
         return {"error": f"unknown tool {name}"}  # web_search / log_resolution are not available in portal chats
 
@@ -431,12 +481,13 @@ def _finalize_chat_turn(sid: str, s: dict, a: dict, reply, history: list, card: 
 
 def _handler_for(s: dict, sid: str, portal: bool, b: dict):
     if not portal:
-        return build_tool_handler(s["auth"], sid)
+        return _hide_infra(build_tool_handler(s["auth"], sid), s["auth"])
     scope = b.get("scope") or {}
     cids = {str(c).strip().lower() for c in (scope.get("cids") or []) if c}
     if not cids:
         raise HTTPException(400, "scope.cids is required")
-    return _make_scoped_handler(cids, s, sid)
+    tickets = [t for t in (scope.get("tickets") or []) if isinstance(t, dict)][:40]
+    return _hide_infra(_make_scoped_handler(cids, s, sid, tickets))
 
 
 # ================= CUSTOMER =================
@@ -479,7 +530,7 @@ async def api_chat(req: Request):
         except Exception as e:
             print("vectorstore prompt add error:", e)
         hist, message = _merge_pending_user(s["history"], message)
-        reply, history, card = await run_turn(hist, message, build_tool_handler(a, sid))
+        reply, history, card = await run_turn(hist, message, _hide_infra(build_tool_handler(a, sid), a))
         return _finalize_chat_turn(sid, s, a, reply, history, card)
     except Exception as e:
         print("chat error:", e)

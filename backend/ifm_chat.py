@@ -13,6 +13,7 @@ import json
 import time
 import asyncio
 import inspect
+import uuid
 import openai
 from openai import AsyncOpenAI
 from dotenv import load_dotenv
@@ -158,6 +159,43 @@ _THINK_CLOSE_RE = re.compile(r"</[^<>\s]{0,30}think[^<>\s]{0,10}>", re.IGNORECAS
 _THINK_OPEN_RE = re.compile(r"<[^</>\s]{0,30}think[^<>\s]{0,10}>", re.IGNORECASE)
 
 
+# Sometimes the model writes its tool call as text instead of using the tool-call field:
+#   <ifm|tool_calls><ifm|tool_call>request_human {"reason": "..."}</ifm|tool_call></ifm|tool_calls>
+# Parse those into real calls (and never show the markup to the customer).
+_TC_BLOCK_RE = re.compile(r"<[^<>/]*tool_call\s*>(.*?)</[^<>]*tool_call\s*>", re.IGNORECASE | re.DOTALL)
+_TC_TAG_RE = re.compile(r"</?[^<>\s]*(?:tool_calls?|ifm\|)[^<>]*>", re.IGNORECASE)
+
+
+def _text_tool_calls(text, allowed):
+    """-> (calls, cleaned_text). calls = [(name, arguments_json)] for known tools only."""
+    calls = []
+    for m in _TC_BLOCK_RE.finditer(text or ""):
+        inner = m.group(1).strip()
+        name, args = None, {}
+        if inner.startswith("{"):
+            try:
+                d = json.loads(inner)
+                name = d.get("name") or (d.get("function") or {}).get("name")
+                a = d.get("arguments") if "arguments" in d else d.get("parameters", {})
+                args = json.loads(a) if isinstance(a, str) else (a or {})
+            except (ValueError, AttributeError):
+                name = None
+        else:
+            head, _, rest = inner.partition("\n")
+            parts = head.strip().split(None, 1)
+            name = parts[0] if parts else None
+            blob = ((parts[1] if len(parts) > 1 else "") + "\n" + rest).strip()
+            if blob:
+                try:
+                    args = json.loads(blob)
+                except ValueError:
+                    args = {}
+        if name in allowed and isinstance(args, dict):
+            calls.append((name, json.dumps(args)))
+    cleaned = _TC_TAG_RE.sub("", _TC_BLOCK_RE.sub("", text or "")).strip()
+    return calls, cleaned
+
+
 class EmptyReply(Exception):
     """IFM returned no usable answer (e.g. only reasoning). The router falls back to Claude."""
 
@@ -250,22 +288,28 @@ async def run_turn(history, user_message, tool_handler, max_iters=8,
             return None, _persistable(), card
 
         content = _strip_think(msg.content)
-        if not msg.tool_calls and not content:
+        if msg.tool_calls:
+            calls = [{"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments or "{}"}} for tc in msg.tool_calls]
+        else:
+            # tool call written as text: run it, and keep the markup out of the reply
+            parsed, content = _text_tool_calls(content, allowed)
+            calls = [{"id": f"call_{uuid.uuid4().hex[:16]}", "type": "function", "function": {"name": n, "arguments": a}} for n, a in parsed]
+        if not calls and not content:
             print("ifm: empty answer after removing reasoning text")
             raise EmptyReply()
         entry = {"role": "assistant", "content": content, "reasoning_content": _reasoning_of(msg)}
-        if msg.tool_calls:
-            entry["tool_calls"] = [tc.model_dump(exclude_none=True) for tc in msg.tool_calls]
+        if calls:
+            entry["tool_calls"] = calls
         messages.append(entry)
 
-        if not msg.tool_calls:
+        if not calls:
             return content, _persistable(), card
 
         hand_over = False
-        for tc in msg.tool_calls:
-            name = tc.function.name
+        for tc in calls:
+            name = tc["function"]["name"]
             try:
-                args = json.loads(tc.function.arguments or "{}")
+                args = json.loads(tc["function"]["arguments"] or "{}")
             except json.JSONDecodeError:
                 result = {"error": "invalid tool arguments (not valid JSON)"}
             else:
@@ -273,7 +317,7 @@ async def run_turn(history, user_message, tool_handler, max_iters=8,
             content_str = json.dumps(result)
             if len(content_str) > 8000:
                 content_str = content_str[:8000]
-            messages.append({"role": "tool", "tool_call_id": tc.id, "content": content_str})
+            messages.append({"role": "tool", "tool_call_id": tc["id"], "content": content_str})
             if handoff_after and handoff_after(name, result):
                 hand_over = True
         if hand_over:
